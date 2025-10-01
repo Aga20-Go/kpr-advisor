@@ -1,0 +1,321 @@
+import os
+from typing import List, Tuple
+
+import streamlit as st
+from dotenv import load_dotenv
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
+
+# -----------------------------------------------------------------------------
+# Page config
+# -----------------------------------------------------------------------------
+st.set_page_config(page_title="KPR Advisor", page_icon="🏠")
+
+# -----------------------------------------------------------------------------
+# Bootstrap & constants
+# -----------------------------------------------------------------------------
+load_dotenv()  # loads .env in current working dir
+
+APP_TITLE = "🏠 KPR Advisor — Personal Banking Chatbot"
+DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_TEMPERATURE = 0.5
+
+# Default policy knobs (you can tweak)
+DEFAULT_MAX_DSR = 0.50  # 50% of net income
+DEFAULT_MAX_LTV = 0.90  # 90% loan-to-value (typical maximum, depends on bank/product)
+CURRENCY = "IDR"
+
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+def resolve_google_api_key() -> str:
+    """
+    Priority:
+    1) st.secrets["GOOGLE_API_KEY"]
+    2) env var GOOGLE_API_KEY (including values loaded from .env)
+    """
+    try:
+        if "GOOGLE_API_KEY" in st.secrets and st.secrets["GOOGLE_API_KEY"]:
+            return st.secrets["GOOGLE_API_KEY"]
+    except Exception:
+        pass
+    env_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    return ""
+
+
+def init_llm(key: str, model_name: str, temp: float) -> ChatGoogleGenerativeAI:
+    return ChatGoogleGenerativeAI(
+        model=model_name,
+        google_api_key=key,
+        temperature=temp,
+    )
+
+
+def rupiah(x: float) -> str:
+    try:
+        return f"Rp{int(round(x, 0)):,}".replace(",", ".")
+    except Exception:
+        return f"Rp{x}"
+
+
+def monthly_payment(principal: float, annual_rate_pct: float, years: int) -> float:
+    """
+    Standard annuity formula:
+      A = P * r / (1 - (1 + r)^-n)
+      r = annual_rate/12, n = years*12
+    """
+    if principal <= 0 or years <= 0:
+        return 0.0
+    r = (annual_rate_pct / 100.0) / 12.0
+    n = years * 12
+    if r == 0:
+        return principal / n
+    try:
+        return principal * r / (1 - (1 + r) ** (-n))
+    except ZeroDivisionError:
+        return 0.0
+
+
+def max_principal_from_dsr(net_income: float, expenses: float, dsr: float, annual_rate_pct: float, years: int) -> float:
+    """
+    Back-solve principal allowed from a DSR target.
+    allowable_monthly_payment = max(0, (net_income - expenses) * dsr)
+    Then invert annuity formula for P.
+    """
+    capacity = max(0.0, (net_income - expenses) * dsr)
+    r = (annual_rate_pct / 100.0) / 12.0
+    n = years * 12
+    if r == 0:
+        return capacity * n
+    try:
+        # P = A * (1 - (1+r)^-n) / r
+        return capacity * (1 - (1 + r) ** (-n)) / r
+    except ZeroDivisionError:
+        return 0.0
+
+
+def ensure_messages_initialized(sys_prompt: str, banker_context: str):
+    """
+    Initialize chat history once. Place system prompts at the top:
+    1) banker_context (finance snapshot + role)
+    2) sys_prompt (optional extras)
+    """
+    if "messages" not in st.session_state:
+        st.session_state.messages: List[dict] = []
+        if banker_context.strip():
+            st.session_state.messages.append({"role": "system", "content": banker_context.strip()})
+        if sys_prompt.strip():
+            st.session_state.messages.append({"role": "system", "content": sys_prompt.strip()})
+
+
+# -----------------------------------------------------------------------------
+# Title / Subtitle
+# -----------------------------------------------------------------------------
+st.title(APP_TITLE)
+st.subheader("Silakan tanya semua hal tentang KPR. Saya akan bantu sebagai **Personal Banker** Anda.", divider="rainbow")
+
+# -----------------------------------------------------------------------------
+# Onboarding / Inputs
+# -----------------------------------------------------------------------------
+if "setup_complete" not in st.session_state:
+    st.session_state.setup_complete = False
+
+def complete_setup():
+    st.session_state.setup_complete = True
+
+if not st.session_state.setup_complete:
+    st.subheader("Data Nasabah & Rencana KPR", divider="rainbow")
+
+    # Persist across reruns
+    if "nama" not in st.session_state: st.session_state["nama"] = ""
+    if "gaji_bersih" not in st.session_state: st.session_state["gaji_bersih"] = 0
+    if "pengeluaran" not in st.session_state: st.session_state["pengeluaran"] = 0
+    if "harga_properti" not in st.session_state: st.session_state["harga_properti"] = 0
+    if "dp" not in st.session_state: st.session_state["dp"] = 0
+    if "tenor_tahun" not in st.session_state: st.session_state["tenor_tahun"] = 15
+    if "bunga_tahunan" not in st.session_state: st.session_state["bunga_tahunan"] = 10
+    if "max_dsr" not in st.session_state: st.session_state["max_dsr"] = DEFAULT_MAX_DSR
+    if "max_ltv" not in st.session_state: st.session_state["max_ltv"] = DEFAULT_MAX_LTV
+
+    # Inputs
+    st.session_state["nama"] = st.text_input("Nama", value=st.session_state["nama"], placeholder="Nama lengkap")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.session_state["gaji_bersih"] = st.number_input("Gaji Bersih Bulanan (IDR)", min_value=0, step=1_000_000, value=float(st.session_state["gaji_bersih"]))
+        st.session_state["harga_properti"] = st.number_input("Harga Properti (IDR)", min_value=0, step=50_000_000, value=float(st.session_state["harga_properti"]))
+        st.session_state["tenor_tahun"] = st.number_input("Tenor (tahun)", min_value=1, max_value=30, step=1, value=int(st.session_state["tenor_tahun"]))
+    with c2:
+        st.session_state["pengeluaran"] = st.number_input("Total Pengeluaran Bulanan (IDR)", min_value=0, step=500_000, value=float(st.session_state["pengeluaran"]))
+        st.session_state["dp"] = st.number_input("Uang Muka / DP (IDR)", min_value=0, step=10_000_000, value=float(st.session_state["dp"]))
+        st.session_state["bunga_tahunan"] = st.number_input("Bunga Tahunan (%)", min_value=0, max_value=25, step=0.1, value=float(st.session_state["bunga_tahunan"]))
+
+    with st.expander("Kebijakan Perhitungan (opsional)"):
+        cc1, cc2 = st.columns(2)
+        with cc1:
+            st.session_state["max_dsr"] = st.slider("Batas DSR (Debt Service Ratio)", 0.10, 0.70, float(st.session_state["max_dsr"]), 0.01)
+        with cc2:
+            st.session_state["max_ltv"] = st.slider("Batas Maks LTV (Loan-to-Value)", 0.5, 1.0, float(st.session_state["max_ltv"]), 0.01)
+
+    # Quick sanity panel
+    st.caption("**Catatan:** angka-angka ini simulasi dan dapat berbeda sesuai kebijakan bank & profil risiko.")
+
+    st.button("Mulai Konsultasi", on_click=complete_setup, type="primary")
+
+# -----------------------------------------------------------------------------
+# Chat stage (Gemini) — only after setup
+# -----------------------------------------------------------------------------
+if st.session_state.setup_complete:
+    # Sidebar settings
+    with st.sidebar:
+        st.header("⚙️ Model Settings")
+        model = st.selectbox("Model", [DEFAULT_MODEL, "gemini-1.5-flash", "gemini-1.5-pro"], index=0)
+        temperature = st.slider("Temperature", 0.0, 1.0, DEFAULT_TEMPERATURE, 0.05)
+        sys_prompt = st.text_area(
+            "System prompt tambahan (opsional)",
+            value="",
+            height=90,
+            help="Instruksi tambahan untuk gaya/tone (opsional)."
+        )
+        reset_btn = st.button("Reset Percakapan 🗑️")
+
+    # Resolve API key now
+    google_api_key = resolve_google_api_key()
+    if not google_api_key:
+        st.error(
+            "❌ Tidak ditemukan Google API Key.\n\n"
+            "Tambahkan di file `.env` sebagai `GOOGLE_API_KEY=your-key`, "
+            "set sebagai environment variable, atau taruh di `st.secrets`.\n\n"
+            "Buat key di sini 👉 https://aistudio.google.com/api-keys"
+        )
+        st.stop()
+
+    # Initialize LLM if config changed
+    needs_reinit = (
+        "llm" not in st.session_state
+        or st.session_state.get("_last_key") != google_api_key
+        or st.session_state.get("_last_model") != model
+        or st.session_state.get("_last_temp") != temperature
+    )
+    if needs_reinit:
+        st.session_state.llm = init_llm(google_api_key, model, temperature)
+        st.session_state._last_key = google_api_key
+        st.session_state._last_model = model
+        st.session_state._last_temp = temperature
+
+    # Reset conversation
+    if reset_btn:
+        for k in ("messages",):
+            st.session_state.pop(k, None)
+        st.rerun()
+
+    # ------------------ Affordability math snapshot ------------------
+    nama = st.session_state.get("nama", "").strip() or "Nasabah"
+    gaji_bersih = float(st.session_state.get("gaji_bersih", 0))
+    pengeluaran = float(st.session_state.get("pengeluaran", 0))
+    harga = float(st.session_state.get("harga_properti", 0))
+    dp = float(st.session_state.get("dp", 0))
+    tenor = int(st.session_state.get("tenor_tahun", 1))
+    bunga = float(st.session_state.get("bunga_tahunan", 0))
+    max_dsr = float(st.session_state.get("max_dsr", DEFAULT_MAX_DSR))
+    max_ltv = float(st.session_state.get("max_ltv", DEFAULT_MAX_LTV))
+
+    need_loan = max(0.0, harga - dp)
+    ltv = need_loan / harga if harga > 0 else 0.0
+    pay_est = monthly_payment(need_loan, bunga, tenor)
+    max_principal_dsr = max_principal_from_dsr(gaji_bersih, pengeluaran, max_dsr, bunga, tenor)
+    dsr_used = (pay_est / max(1.0, gaji_bersih - pengeluaran)) if (gaji_bersih - pengeluaran) > 0 else 0.0
+
+    # Display snapshot
+    st.subheader("Ringkasan Simulasi", divider="rainbow")
+    colA, colB, colC = st.columns(3)
+    with colA:
+        st.metric("Kebutuhan Pinjaman", rupiah(need_loan))
+        st.metric("Angsuran / bulan (est.)", rupiah(pay_est))
+    with colB:
+        st.metric("DSR Terpakai (est.)", f"{dsr_used*100:,.1f}%")
+        st.metric("Batas DSR", f"{max_dsr*100:,.0f}%")
+    with colC:
+        st.metric("LTV (pinjaman/harga)", f"{ltv*100:,.1f}%")
+        st.metric("Batas LTV", f"{max_ltv*100:,.0f}%")
+
+    # Compliance hints
+    dsr_flag = dsr_used <= max_dsr if (gaji_bersih - pengeluaran) > 0 else False
+    ltv_flag = ltv <= max_ltv if harga > 0 else True
+    if not dsr_flag or not ltv_flag:
+        st.warning(
+            "⚠️ Catatan kelayakan awal:\n"
+            f"- DSR terpenuhi: {'✅' if dsr_flag else '❌'}\n"
+            f"- LTV dalam batas: {'✅' if ltv_flag else '❌'}",
+            icon="⚠️",
+        )
+
+    # ------------------ Banker role system prompt ------------------
+    banker_context = f"""
+Anda adalah **Personal Banking Officer** berpengalaman yang membantu nasabah mengambil keputusan KPR secara bijak.
+Berikan nasihat praktis dan bertanggung jawab, tekankan manajemen risiko, dan jelaskan opsi (fixed vs floating, top-up, KPR syariah, penalty pelunasan, biaya-biaya).
+
+Profil nasabah:
+- Nama: {nama}
+- Gaji bersih bulanan: {rupiah(gaji_bersih)}
+- Total pengeluaran bulanan: {rupiah(pengeluaran)}
+- Harga properti: {rupiah(harga)}
+- DP: {rupiah(dp)}
+- Tenor: {tenor} tahun
+- Bunga: {bunga:.2f}% p.a.
+- Batas DSR kebijakan: {max_dsr*100:.0f}%
+- Batas LTV kebijakan: {max_ltv*100:.0f}%
+
+Perhitungan awal:
+- Kebutuhan pinjaman: {rupiah(need_loan)}
+- Perkiraan angsuran/bulan: {rupiah(pay_est)}
+- DSR terpakai (estimasi): {dsr_used*100:.1f}%
+- LTV: {ltv*100:.1f}%
+- Estimasi maksimum pokok pinjaman sesuai DSR: {rupiah(max_principal_dsr)}
+
+Instruksi gaya & batasan:
+- Gunakan bahasa Indonesia yang ramah, singkat, dan jelas.
+- Tawarkan langkah-langkah konkret (contoh: tambah DP sekian, pilih tenor sekian, opsi fix-floating).
+- Jangan memberikan janji persetujuan kredit.
+- Sarankan pengumpulan dokumen dan pengecekan skor kredit bila relevan.
+- Jika data kurang, ajukan pertanyaan klarifikasi satu per satu.
+"""
+
+    # Initialize messages once
+    ensure_messages_initialized(sys_prompt=sys_prompt, banker_context=banker_context)
+
+    # Render chat history (skip system messages)
+    for msg in st.session_state.messages:
+        if msg["role"] == "system":
+            continue
+        with st.chat_message("user" if msg["role"] == "user" else "assistant"):
+            st.markdown(msg["content"])
+
+    # Chat input
+    user_text = st.chat_input("Tulis pertanyaan Anda tentang KPR…")
+    if user_text:
+        st.session_state.messages.append({"role": "user", "content": user_text})
+        with st.chat_message("user"):
+            st.markdown(user_text)
+
+        # Convert to LangChain messages
+        lc_messages = []
+        for m in st.session_state.messages:
+            if m["role"] == "system":
+                lc_messages.append(SystemMessage(content=m["content"]))
+            elif m["role"] == "user":
+                lc_messages.append(HumanMessage(content=m["content"]))
+            else:
+                lc_messages.append(AIMessage(content=m["content"]))
+
+        # Generate response
+        try:
+            with st.chat_message("assistant"):
+                with st.spinner("Sedang menganalisis…"):
+                    result = st.session_state.llm.invoke(lc_messages)
+                    ai_text = getattr(result, "content", str(result))
+                    st.markdown(ai_text)
+            st.session_state.messages.append({"role": "assistant", "content": ai_text})
+        except Exception as e:
+            st.error(f"Error: {e}")
